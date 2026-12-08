@@ -153,6 +153,18 @@ async def get_all_group_list():
             raise Exception(f'{sid}获取群列表出错')
     return group_list
 
+# 获取群成员列表
+async def get_group_members(group_id: int):
+    member_list = set()
+    for sid in hoshino.get_self_ids():
+        try:
+            ml = await cqbot.get_group_member_list(group_id=group_id, self_id=int(sid))
+            for m in ml:
+                member_list.add(m['user_id'])
+        except:
+            raise Exception(f'{sid}获取群{group_id}成员列表出错')
+    return member_list
+
 
 async def send_sv_group(sv, message):
     gl = sv.enable_group

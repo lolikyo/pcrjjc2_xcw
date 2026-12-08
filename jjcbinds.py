@@ -19,14 +19,17 @@ class JJCBindsStorage:
 
     def _create_table(self):
         with self.lock:
+            conn = self._connect()
             try:
-                self._connect().execute('''CREATE TABLE IF NOT EXISTS JJCBinds
+                conn.execute('''CREATE TABLE IF NOT EXISTS JJCBinds
                     (ID INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,/* 主键，自动增加*/
                      GAME_ID TEXT  NOT NULL UNIQUE, /* 游戏ID，添加唯一约束 */
                      USER_ID TEXT NOT NULL, /* 绑定QQ */
                      GROUP_ID TEXT NOT NULL, /* 绑定群 */
                      ARENA INT NOT NULL DEFAULT 1, /* 竞技场开关 */
                      GRAND_ARENA INT NOT NULL DEFAULT 1, /* 公主竞技场开关 */
+                     ARENA_RISK_LIMITED INT NOT NULL DEFAULT 0, /* 竞技场风控限制 */
+                     GRAND_ARENA_RISK_LIMITED INT NOT NULL DEFAULT 0, /* 公主竞技场风控限制 */
                      NOTIFY_CHANNEL INT NOT NULL DEFAULT 1, /* 通知渠道 群聊1，私聊0*/
                      NOTIFY_TYPE INT NOT NULL DEFAULT 1, /* 通知类型 仅下降1，全部0*/
                      ALL_DAY INT NOT NULL DEFAULT 1, /* 通知时间范围 全天 1,下午13:00-16:00 0*/
@@ -35,11 +38,18 @@ class JJCBindsStorage:
                      NOTICE_RANK INT NOT NULL DEFAULT 15001 /* 指定排名以内提醒 */
                       )
                     '''
-                                        )
-            except Exception as e:
+                )
+                columns = {row[1] for row in conn.execute('PRAGMA table_info(JJCBinds)')}
+                for column in ('ARENA_RISK_LIMITED', 'GRAND_ARENA_RISK_LIMITED'):
+                    if column not in columns:
+                        conn.execute(
+                            f'ALTER TABLE JJCBinds ADD COLUMN {column} INT NOT NULL DEFAULT 0'
+                        )
+                conn.commit()
+            except sqlite3.Error as e:
                 raise Exception(f'创建JJCBinds表失败{e}')
             finally:
-                self._connect().close()
+                conn.close()
 
     def add(self, game_id, user_id, group_id):
         with self.lock:
@@ -59,11 +69,13 @@ class JJCBindsStorage:
             conn = self._connect()
             try:
                 conn.execute('''UPDATE JJCbinds SET USER_ID = ?,GROUP_ID=?, ARENA=?,GRAND_ARENA=?,
-                NOTIFY_CHANNEL=?,NOTIFY_TYPE=?,ALL_DAY=?,LOGIN_NOTICE=?,NOTICE_INTERVAL=?,NOTICE_RANK=?
+                ARENA_RISK_LIMITED=?,GRAND_ARENA_RISK_LIMITED=?,NOTIFY_CHANNEL=?,NOTIFY_TYPE=?,
+                ALL_DAY=?,LOGIN_NOTICE=?,NOTICE_INTERVAL=?,NOTICE_RANK=?
                 WHERE GAME_ID = ?
                 ''', (
-                    bind['user_id'], bind['group_id'], bind['arena'], bind['grand_arena'], bind['notify_channel'],
-                    bind['notify_type'],
+                    bind['user_id'], bind['group_id'], bind['arena'], bind['grand_arena'],
+                    bind.get('arena_risk_limited', 0), bind.get('grand_arena_risk_limited', 0),
+                    bind['notify_channel'], bind['notify_type'],
                     bind['all_day'], bind['login_notice'], bind['notice_interval'], bind['notice_rank'], bind['game_id']
                 )
                              )

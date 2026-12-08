@@ -291,7 +291,7 @@ for ac_info in acinfos:
 
 def get_clients_status():
     avail = any(inst.client.status == ClientStatus.ONLINE for inst in inst_list)
-    maintenance = any(inst.client.status == ClientStatus.MAINTENANCE for inst in inst_list)
+    maintenance = not avail and any(inst.client.status == ClientStatus.MAINTENANCE for inst in inst_list)
     return avail, maintenance
 
 

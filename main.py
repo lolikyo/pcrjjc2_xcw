@@ -1,4 +1,7 @@
 import datetime
+import json
+import os
+import tempfile
 from copy import deepcopy
 from itertools import groupby
 from operator import itemgetter
@@ -24,21 +27,86 @@ id_user_tmp = {}  # 群用户最近一次选择的订阅id
 last_check = {}  # 群用户最近一次选择订阅的时间
 cache = {}  # 排名缓存
 detail_cache = {}  # 详细查询信息缓存
-jjc_fre_cache = set()
-pjjc_fre_cache = set()
 fre_lock = asyncio.Lock()
 
-avail_notify = 'broad'  # bot状态变化通知渠道 admin broad off，默认向群组广播
-fre_detect = True  # 击剑风控开关，默认开启
-bind_limit = 3  # 最大绑定数限制，默认为3
-bind_share = True  # 订阅分享功能，@群友查询群友排名
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.json')
+DEFAULT_CONFIG = {
+    'avail_notify': 'broad',
+    'fre_detect': True,
+    'bind_limit': 3,
+    'bind_share': True,
+}
 
-status = False, False
-fail_cnt = 0
-login_success = False
+
+def write_config(config_data):
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                'w', encoding='utf-8', dir=os.path.dirname(CONFIG_PATH),
+                prefix='.config-', suffix='.tmp', delete=False) as config_file:
+            temp_path = config_file.name
+            json.dump(config_data, config_file, ensure_ascii=False, indent=2)
+            config_file.write('\n')
+        os.replace(temp_path, CONFIG_PATH)
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+def load_config():
+    if not os.path.exists(CONFIG_PATH):
+        config_data = DEFAULT_CONFIG.copy()
+        write_config(config_data)
+        return config_data
+
+    with open(CONFIG_PATH, encoding='utf-8') as config_file:
+        loaded_config = json.load(config_file)
+    if not isinstance(loaded_config, dict):
+        raise ValueError('config.json 必须是JSON对象')
+
+    config_data = DEFAULT_CONFIG.copy()
+    config_data.update(loaded_config)
+    if config_data['avail_notify'] not in ('admin', 'broad'):
+        raise ValueError('config.json 的 avail_notify 必须为 admin 或 broad')
+    if type(config_data['fre_detect']) is not bool:
+        raise ValueError('config.json 的 fre_detect 必须为布尔值')
+    if type(config_data['bind_limit']) is not int:
+        raise ValueError('config.json 的 bind_limit 必须为整数')
+    if type(config_data['bind_share']) is not bool:
+        raise ValueError('config.json 的 bind_share 必须为布尔值')
+
+    if config_data != loaded_config:
+        write_config(config_data)
+    return config_data
+
+
+def persist_config_setting(key, value):
+    updated_config = dict(config)
+    updated_config[key] = value
+    try:
+        write_config(updated_config)
+    except OSError as e:
+        sv.logger.error(f'保存配置文件{CONFIG_PATH}失败：{e}')
+        return False
+    config.update(updated_config)
+    return True
+
+
+config = load_config()
+avail_notify = config['avail_notify']
+fre_detect = config['fre_detect']
+bind_limit = config['bind_limit']
+bind_share = config['bind_share']
+
+status = None
+status_candidate = None
+status_candidate_count = 0
+status_confirm_count = 3
+status_notified = None
 # 数据库对象初始化
 JJCH = JJCHistoryStorage()
 JJCB = JJCBindsStorage()
+JJCB.refresh()
 
 
 class PriorityEntry(object):
@@ -96,6 +164,8 @@ async def on_arena_bind(bot, ev):
                 # 以下默认开启
                 'arena': old_bind['arena'],
                 'grand_arena': old_bind['grand_arena'],
+                'arena_risk_limited': old_bind['arena_risk_limited'],
+                'grand_arena_risk_limited': old_bind['grand_arena_risk_limited'],
                 'notify_channel': old_bind['notify_channel'],
                 'notify_type': old_bind['notify_type'],
                 'all_day': old_bind['all_day'],
@@ -268,11 +338,17 @@ async def query_binds(bot, ev):
                 id_name = cache[game_id][3]
             except:
                 id_name = ''
+            arena_status = '开启（风控暂时暂停推送）' \
+                if fre_detect and bind['arena'] and bind['arena_risk_limited'] \
+                else '开启' if bind['arena'] else '关闭'
+            grand_arena_status = '开启（风控暂时暂停推送）' \
+                if fre_detect and bind['grand_arena'] and bind['grand_arena_risk_limited'] \
+                else '开启' if bind['grand_arena'] else '关闭'
             msg_list.append(f'\n{n}.游戏昵称:{id_name}\n')
             msg_list.append(f"竞技场绑定ID：{bind['game_id']}\n"
                             f"竞技场绑定群聊：{bind['group_id']}\n"
-                            f"战斗竞技场订阅：{'开启' if bind['arena'] else '关闭'}\n"
-                            f"公主竞技场订阅：{'开启' if bind['grand_arena'] else '关闭'}\n"
+                            f"战斗竞技场订阅：{arena_status}\n"
+                            f"公主竞技场订阅：{grand_arena_status}\n"
                             f"排名变化推送方式：{'群聊' if bind['notify_channel'] else '私聊'}\n"
                             f"排名推送范围：{'仅下降' if bind['notify_type'] else '推送全部'}\n"
                             f"推送时间范围：{'全天' if bind['all_day'] else '每天13:00-16:00'}\n"
@@ -338,12 +414,14 @@ def if_not_expired(key):
             return True, ''
 
 
-async def bind_switch(bot, ev, game_id, setting_item_key, value):
+async def bind_switch(bot, ev, game_id, setting_item_key, value, clear_risk_key=None):
     try:
         a_game_bind = JJCB.select_by_game_id(game_id)
         if a_game_bind:
             bind = a_game_bind[0]
             bind[setting_item_key] = value
+            if clear_risk_key:
+                bind[clear_risk_key] = 0
             JJCB.update(bind)
             msg = f'{ev["match"].group(0)}成功'
             await bot.send(ev, msg, at_sender=True)
@@ -429,16 +507,10 @@ async def switch_arena(bot, ev):
     if not flag:
         return
     item_key = 'arena' if ev['match'].group(2) is None else 'grand_arena'
+    risk_key = 'arena_risk_limited' if item_key == 'arena' else 'grand_arena_risk_limited'
     value = 1 if ev['match'].group(1) in ('启用', '开启') else 0
     async with fre_lock:
-        if game_id in jjc_fre_cache and item_key == 'arena':
-            await fre_bind_switch(set(game_id), 'jjc', True if value else False, False)
-            jjc_fre_cache.discard(game_id)
-        elif game_id in pjjc_fre_cache and item_key == 'grand_arena':
-            await fre_bind_switch(set(game_id), 'pjjc', True if value else False, False)
-            pjjc_fre_cache.discard(game_id)
-        else:
-            await bind_switch(bot, ev, game_id, item_key, value)
+        await bind_switch(bot, ev, game_id, item_key, value, risk_key)
 
 
 @sv.on_rex(r'^切换(群聊|私聊)$')
@@ -580,52 +652,45 @@ async def send_parena_history(bot, ev):
         await bot.send(ev, ''.join(msg_list), at_sender=True)
 
 
-# 关键轮询
 @sv.scheduled_job('interval', minutes=0.2)
 async def on_arena_schedule():
-    global status, login_success, fail_cnt
-    last_avail, last_maintenance = status
+    global status, status_candidate, status_candidate_count, status_notified
     avail, maintenance = get_clients_status()
-    status = (avail, maintenance)
-
-    if maintenance:
-        if not last_maintenance:
-            msg = "竞技场推送服务不可用，服务器维护中"
-            if avail_notify == 'broad':
-                await send_sv_group(sv, msg)
-            else:
-                await send_to_admin(msg)
-        fail_cnt = 0
-        login_success = False
-        return
-    else:
-        if last_maintenance:
-            msg = "竞技场推送服务恢复中，服务器维护结束"
-            if avail_notify == 'broad':
-                await send_sv_group(sv, msg)
-            else:
-                await send_to_admin(msg)
-
-    if not login_success:
-        if not avail:
-            return
-        else:
-            login_success = True
-            msg = "竞技场推送服务已开始"
-            if avail_notify == 'broad':
-                await send_sv_group(sv, msg)
-            else:
-                await send_to_admin(msg)
-
     if avail:
-        if fail_cnt >= 3:
-            msg = "竞技场推送服务已恢复"
-            if avail_notify == 'broad':
-                await send_sv_group(sv, msg)
-            else:
-                await send_to_admin(msg)
-        fail_cnt = 0
+        observed_status = 'available'
+    elif maintenance:
+        observed_status = 'maintenance'
+    else:
+        observed_status = 'offline'
 
+    if observed_status == status_candidate:
+        status_candidate_count = min(status_candidate_count + 1, status_confirm_count)
+    else:
+        status_candidate = observed_status
+        status_candidate_count = 1
+
+    status = observed_status
+    if (status_candidate_count >= status_confirm_count
+            and observed_status != status_notified
+            and not (status_notified is None and observed_status == 'offline')):
+        previous_status = status_notified
+        status_notified = observed_status
+        if observed_status == 'maintenance':
+            msg = "竞技场推送服务不可用，服务器维护中"
+        elif previous_status == 'maintenance':
+            msg = "竞技场推送服务恢复中，服务器维护结束" if observed_status == 'available' \
+                else "服务器维护结束，但客户端仍全部离线"
+        elif observed_status == 'available':
+            msg = "竞技场推送服务已开始" if previous_status is None else "竞技场推送服务已恢复"
+        else:
+            msg = "竞技场推送服务不可用，客户端全部离线"
+
+        if avail_notify == 'broad':
+            await send_sv_group(sv, msg)
+        else:
+            await send_to_admin(msg)
+
+    if status == 'available':
         if pro_queue.empty():
             JJCB.refresh()
             all_bind_cache = deepcopy(JJCB.bind_cache)
@@ -641,34 +706,42 @@ async def on_arena_schedule():
             size = pro_queue.qsize()
             sv.logger.warning(
                 f"警告，还有{size}个任务等待处理，放弃添加，请检查是否有客户端出现异常，频繁出现此提示请增加客户端数量或者降低查询频率")
+    elif status is None:
+        sv.logger.info('等待获取客户端状态，跳过订阅查询')
+    elif status == 'maintenance':
+        sv.logger.error('竞技场推送不可用，服务器维护中')
     else:
-        fail_cnt += 1
-        sv.logger.error(f'竞技场推送不可用，第{fail_cnt}次')
-
-        if fail_cnt == 3:
-            msg = "竞技场推送服务不可用，客户端全部离线"
-            if avail_notify == 'broad':
-                await send_sv_group(sv, msg)
-            else:
-                await send_to_admin(msg)
+        sv.logger.error('竞技场推送不可用，客户端全部离线')
 
 
 @sv.scheduled_job('interval', minutes=15)
 async def check_frequent():
-    if fre_detect:
-        global jjc_fre_cache, pjjc_fre_cache
-        sv.logger.info(f"start check frequent")
-        async with fre_lock:
-            jjc_fre_last = jjc_fre_cache
-            pjjc_fre_last = pjjc_fre_cache
-            jjc_fre_cache = set(JJCH.recent_jjc_ids())
-            pjjc_fre_cache = set(JJCH.recent_pjjc_ids())
-        # 需要解除风控集
-        jjc_fre_release = jjc_fre_last - jjc_fre_cache
-        pjjc_fre_release = pjjc_fre_last - pjjc_fre_cache
-        # 新的风控集合
-        jjc_fre_new = jjc_fre_cache - jjc_fre_last
-        pjjc_fre_new = pjjc_fre_cache - pjjc_fre_last
+    sv.logger.info("start check frequent")
+    async with fre_lock:
+        binds = {str(bind['game_id']): bind for bind in JJCB.select_all()}
+        jjc_fre_last = {
+            game_id for game_id, bind in binds.items() if bind['arena_risk_limited']
+        }
+        pjjc_fre_last = {
+            game_id for game_id, bind in binds.items() if bind['grand_arena_risk_limited']
+        }
+        if fre_detect:
+            jjc_fre_current = {
+                str(game_id) for game_id in JJCH.recent_jjc_ids()
+                if str(game_id) in binds and binds[str(game_id)]['arena']
+            }
+            pjjc_fre_current = {
+                str(game_id) for game_id in JJCH.recent_pjjc_ids()
+                if str(game_id) in binds and binds[str(game_id)]['grand_arena']
+            }
+        else:
+            jjc_fre_current = set()
+            pjjc_fre_current = set()
+
+        jjc_fre_release = jjc_fre_last - jjc_fre_current
+        pjjc_fre_release = pjjc_fre_last - pjjc_fre_current
+        jjc_fre_new = jjc_fre_current - jjc_fre_last
+        pjjc_fre_new = pjjc_fre_current - pjjc_fre_last
         if jjc_fre_new:
             await fre_bind_switch(jjc_fre_new, 'jjc', False)
         if pjjc_fre_new:
@@ -677,8 +750,6 @@ async def check_frequent():
             await fre_bind_switch(jjc_fre_release, 'jjc', True)
         if pjjc_fre_release:
             await fre_bind_switch(pjjc_fre_release, 'pjjc', True)
-    else:
-        pass
 
 
 async def fre_bind_switch(fre_list: set, jjc_type, turn_on: bool, auto=True):
@@ -693,21 +764,19 @@ async def fre_bind_switch(fre_list: set, jjc_type, turn_on: bool, auto=True):
             user_id = bind['user_id']
             msg = ''
             if jjc_type == "pjjc":
+                bind['grand_arena_risk_limited'] = 0 if turn_on else 1
                 if turn_on:
-                    bind['grand_arena'] = 1
-                    msg = f"[CQ:at,qq={user_id}]XCW检测到您绑定的游戏ID{game_id}在15分钟内记录恢复正常，已自动开启该ID的公主竞技场订阅" \
-                        if auto else f"[CQ:at,qq={user_id}]XCW已为您开启游戏ID{game_id}的公主竞技场订阅"
+                    msg = f"[CQ:at,qq={user_id}]XCW检测到您绑定的游戏ID{game_id}在15分钟内记录恢复正常，已解除公主竞技场风控限制，恢复原订阅设置" \
+                        if auto else f"[CQ:at,qq={user_id}]XCW已解除游戏ID{game_id}的公主竞技场风控限制"
                 else:
-                    bind['grand_arena'] = 0
-                    msg = f"[CQ:at,qq={user_id}]XCW检测到您绑定的游戏ID{game_id}在15分钟内记录过于频繁，已暂时关闭该ID的公主竞技场推送，XCW仍会记录变化历史，待下次检测正常后自动恢复，您也可以按照帮助手动开启"
+                    msg = f"[CQ:at,qq={user_id}]XCW检测到您绑定的游戏ID{game_id}在15分钟内记录过于频繁，已暂时限制公主竞技场推送，订阅设置未更改，待下次检测正常后自动恢复"
             elif jjc_type == "jjc":
+                bind['arena_risk_limited'] = 0 if turn_on else 1
                 if turn_on:
-                    bind['arena'] = 1
-                    msg = f"[CQ:at,qq={user_id}]XCW检测到您绑定的游戏ID{game_id}在15分钟内记录恢复正常，已自动开启该ID的竞技场订阅" \
-                        if auto else f"[CQ:at,qq={user_id}]XCW已为您开启游戏ID{game_id}的竞技场订阅"
+                    msg = f"[CQ:at,qq={user_id}]XCW检测到您绑定的游戏ID{game_id}在15分钟内记录恢复正常，已解除竞技场风控限制，恢复原订阅设置" \
+                        if auto else f"[CQ:at,qq={user_id}]XCW已解除游戏ID{game_id}的竞技场风控限制"
                 else:
-                    bind['arena'] = 0
-                    msg = f"[CQ:at,qq={user_id}]XCW检测到您绑定的游戏ID{game_id}在15分钟内记录过于频繁，已暂时关闭该ID的竞技场推送，XCW仍会记录变化历史，待下次检测正常后自动恢复，您也可以按照帮助手动开启"
+                    msg = f"[CQ:at,qq={user_id}]XCW检测到您绑定的游戏ID{game_id}在15分钟内记录过于频繁，已暂时限制竞技场推送，订阅设置未更改，待下次检测正常后自动恢复"
             else:
                 pass
             JJCB.update(bind)
@@ -718,17 +787,20 @@ async def fre_bind_switch(fre_list: set, jjc_type, turn_on: bool, auto=True):
 @on_command('jjc风控列表', only_to_me=False, permission=perm.SUPERUSER)
 async def get_fre_list(session: CommandSession):
     async with fre_lock:
+        binds = JJCB.select_all()
+        jjc_fre_ids = [bind['game_id'] for bind in binds if bind['arena_risk_limited']]
+        pjjc_fre_ids = [bind['game_id'] for bind in binds if bind['grand_arena_risk_limited']]
         msg = "jjc风控列表：\n"
-        if not jjc_fre_cache:
+        if not jjc_fre_ids:
             msg += "无记录\n"
         else:
-            for jjc_fre_id in jjc_fre_cache:
+            for jjc_fre_id in jjc_fre_ids:
                 msg += str(jjc_fre_id) + "\n"
         msg += "pjjc风控列表：\n"
-        if not pjjc_fre_cache:
+        if not pjjc_fre_ids:
             msg += "无记录\n"
         else:
-            for pjjc_fre_id in pjjc_fre_cache:
+            for pjjc_fre_id in pjjc_fre_ids:
                 msg += str(pjjc_fre_id) + "\n"
         msg += "============="
     await session.send(msg)
@@ -739,6 +811,12 @@ async def compare(resall, no, bind_info):
     game_id = bind_info['game_id']
     group_id = bind_info['group_id']
     user_id = bind_info['user_id']
+    arena_enabled = bool(bind_info['arena']) and (
+        not fre_detect or not bind_info['arena_risk_limited']
+    )
+    grand_arena_enabled = bool(bind_info['grand_arena']) and (
+        not fre_detect or not bind_info['grand_arena_risk_limited']
+    )
     try:
         res = resall['user_info']
         res = (
@@ -763,38 +841,51 @@ async def compare(resall, no, bind_info):
                     user_id=int(user_id),
                     message=f'XCW{no}号检测到[CQ:at,qq={user_id}]所绑定的{game_id}游戏昵称发生变化：{last[3]}->{res[3]}'
                 )
-        async with fre_lock:
-            jjc_fre = jjc_fre_cache
-            pjjc_fre = pjjc_fre_cache
-        # 两次间隔排名变化且开启了相关订阅就记录到数据库
+
+        # 登录提醒，提醒间隔默认为30分钟
+        if res[2] - last[2] > bind_info['notice_interval'] * 60 and bind_info['login_notice']:
+            if bind_info['notify_channel']:
+                await send_to_group(
+                    group_id=int(group_id),
+                    message=f'XCW{no}号检测到[CQ:at,qq={user_id}]您所绑定的昵称为{res[3]}的账号最新在线时间发生变化：{timechange2(last[2])}->{timechange2(res[2])}'
+                )
+            else:
+                await send_to_friend(
+                    user_id=int(user_id),
+                    message=f'XCW{no}号检测到您所绑定的昵称为{res[3]}的账号最新在线时间发生变化：{timechange2(last[2])}->{timechange2(res[2])}'
+                )
+
+        # 两次最新时间间隔太短，忽略
+        elif res[2] != last[2] and bind_info['login_notice']:
+            sv.logger.info(f"XCW{no}号检测到{res[3]}的最新时间间隔小于{bind_info['notice_interval']}分钟,忽略")
+
+        # 记录排名变化历史
         if res[0] != last[0]:
-            if bind_info['arena'] or int(game_id) in jjc_fre:
-                try:
-                    JJCH.add(int(game_id), 1, last[0], res[0])
-                    JJCH.refresh(int(game_id), 1)
-                    sv.logger.info(f"XCW{no}号检测到{game_id}: JJC {last[0]}->{res[0]}")
-                except Exception as e:
-                    sv.logger.critical(f"sqlite数据库操作异常{e}")
+            try:
+                JJCH.add(int(game_id), 1, last[0], res[0])
+                JJCH.refresh(int(game_id), 1)
+                sv.logger.info(f"XCW{no}号检测到{game_id}: JJC {last[0]}->{res[0]}")
+            except Exception as e:
+                sv.logger.critical(f"sqlite数据库操作异常{e}")
         if res[1] != last[1]:
-            if bind_info['grand_arena'] or int(game_id) in pjjc_fre:
-                try:
-                    JJCH.add(int(game_id), 0, last[1], res[1])
-                    JJCH.refresh(int(game_id), 0)
-                    sv.logger.info(f"XCW{no}号检测到{game_id}: PJJC {last[1]}->{res[1]}")
-                except Exception as e:
-                    sv.logger.critical(f"sqlite数据库操作异常{e}")
+            try:
+                JJCH.add(int(game_id), 0, last[1], res[1])
+                JJCH.refresh(int(game_id), 0)
+                sv.logger.info(f"XCW{no}号检测到{game_id}: PJJC {last[1]}->{res[1]}")
+            except Exception as e:
+                sv.logger.critical(f"sqlite数据库操作异常{e}")
 
         # 指定排名以外直接忽略
         # 双场提醒都开
-        if bind_info['arena'] and bind_info['grand_arena']:
+        if arena_enabled and grand_arena_enabled:
             if res[0] > bind_info['notice_rank'] and res[1] > bind_info['notice_rank']:
                 return
         # 只开竞技场提醒
-        elif bind_info['arena']:
+        elif arena_enabled:
             if res[0] > bind_info['notice_rank']:
                 return
         # 只开公主竞技场提醒
-        elif bind_info['grand_arena']:
+        elif grand_arena_enabled:
             if res[1] > bind_info['notice_rank']:
                 return
         # 双场提醒都关，直接return
@@ -805,7 +896,7 @@ async def compare(resall, no, bind_info):
         # 时间判断
         if "13:00:00" < now_localtime < "16:00:00" or bind_info['all_day']:
             # 开启相关订阅就推送下降变化
-            if res[0] > last[0] and bind_info['arena']:
+            if res[0] > last[0] and arena_enabled:
                 if bind_info['notify_channel']:
                     await send_to_group(
                         group_id=int(group_id),
@@ -817,7 +908,7 @@ async def compare(resall, no, bind_info):
                         message=f'XCW{no}号检测到您所绑定的昵称为{res[3]}的竞技场排名发生变化：{last[0]}->{res[0]}，↓降低了{res[0] - last[0]}名。'
                     )
 
-            if res[1] > last[1] and bind_info['grand_arena']:
+            if res[1] > last[1] and grand_arena_enabled:
                 if bind_info['notify_channel']:
                     await send_to_group(
                         group_id=int(group_id),
@@ -831,7 +922,7 @@ async def compare(resall, no, bind_info):
 
             # 设定为仅下降关时才推送上升变化
             if not bind_info['notify_type']:
-                if res[0] < last[0] and bind_info['arena']:
+                if res[0] < last[0] and arena_enabled:
                     if bind_info['notify_channel']:
                         await send_to_group(
                             group_id=int(group_id),
@@ -843,7 +934,7 @@ async def compare(resall, no, bind_info):
                             message=f'XCW{no}号检测到您所绑定的昵称为{res[3]}的竞技场排名发生变化：{last[0]}->{res[0]}，↑上升了{last[0] - res[0]}名。'
                         )
 
-                if res[1] < last[1] and bind_info['grand_arena']:
+                if res[1] < last[1] and grand_arena_enabled:
                     if bind_info['notify_channel']:
                         await send_to_group(
                             group_id=int(group_id),
@@ -854,23 +945,6 @@ async def compare(resall, no, bind_info):
                             user_id=int(user_id),
                             message=f'XCW{no}号检测到您所绑定的昵称为{res[3]}的公主竞技场排名发生变化：{last[1]}->{res[1]}，↑上升了{last[1] - res[1]}名。'
                         )
-
-            # 登录提醒，提醒间隔默认为30分钟
-            if res[2] - last[2] > bind_info['notice_interval'] * 60 and bind_info['login_notice']:
-                if bind_info['notify_channel']:
-                    await send_to_group(
-                        group_id=int(group_id),
-                        message=f'XCW{no}号检测到[CQ:at,qq={user_id}]您所绑定的昵称为{res[3]}的账号最新在线时间发生变化：{timechange2(last[2])}->{timechange2(res[2])}'
-                    )
-                else:
-                    await send_to_friend(
-                        user_id=int(user_id),
-                        message=f'XCW{no}号检测到您所绑定的昵称为{res[3]}的账号最新在线时间发生变化：{timechange2(last[2])}->{timechange2(res[2])}'
-                    )
-
-            # 两次最新时间间隔太短，忽略
-            elif res[2] != last[2] and bind_info['login_notice']:
-                sv.logger.info(f"XCW{no}号检测到{res[3]}的最新时间间隔小于{bind_info['notice_interval']}分钟,忽略")
     except Exception as e:
         err_msg = f'群:{group_id}\n' \
                   f'QQ:{user_id}\n' \
@@ -965,7 +1039,7 @@ async def send_sub_user(session: CommandSession):
             group_msg = f'查询完毕，{group_id} {group_name}，有{len(sorted_list)}个用户'
             msg = ''.join(msg_list) + group_msg
             if err_user_list:
-                msg = msg + ''.join(err_user_list) + f"用户状态异常，请检查他们是否还在群聊{group_name}中"
+                msg = msg + '\n' + ''.join(err_user_list) + f"以上用户状态异常，请检查他们是否还在群聊{group_name}中"
         await session.send(msg)
     else:
         await session.send("参数有误")
@@ -995,23 +1069,39 @@ async def leave_notice(session: NoticeSession):
                 delete_game_bind(bind['game_id'])
 
 
-# 清理无效用户配置
+# 清理无效配置
 @on_command('jjc无效清理', only_to_me=False, permission=perm.SUPERUSER)
 async def clean_sub_invalid(session: CommandSession):
     egl = sv.enable_group
     gl_ids = await get_all_group_list()
-    n = 0
-    msg_list = []
+    msg_group_list = []
+    msg_bind_list = []
     group_list = JJCB.select_group()
-    for result in group_list:
-        gid = result['group_id']
+    for group in group_list:
+        gid = group['group_id']
+        print(f'正在检查群{gid}的订阅有效性')
         a = int(gid) not in egl
         b = int(gid) not in gl_ids
         if a or b:
             n = n + 1
             delete_group_bind(gid)
-            msg_list.append(f'{gid} ')
-    msg = ''.join(msg_list) + f"\n清理完毕，清理了{n}个失效群的订阅"
+            msg_group_list.append(f'{gid} ')
+        else:
+            members = await get_group_members(int(gid))
+            print(f'群{gid}成员列表获取成功{members}')
+            users = JJCB.select_user_by_group_id(gid)
+            user_ids = set(int(user['user_id']) for user in users)
+            print(f'群{gid}订阅用户列表获取成功{user_ids}')
+            invalid_user_ids = user_ids - members
+            print(f'群{gid}无效用户列表: {invalid_user_ids}')
+            for invalid_user_id in invalid_user_ids:
+                binds = JJCB.select_by_user_id(str(invalid_user_id))
+                for bind in binds:
+                    if bind['group_id'] == gid:
+                        delete_game_bind(bind['game_id'])
+                        msg_bind_list.append(f'群:{gid} QQ:{invalid_user_id} ')
+    msg = ''.join(msg_group_list) + f"\n清理了{len(msg_group_list)}个失效群订阅" + '\n' + ''.join(
+        msg_bind_list) + f"\n清理了{len(msg_bind_list)}个失效用户订阅"
     await session.finish(msg)
 
 
@@ -1074,6 +1164,7 @@ async def sleep_clean(resall, info, limit_rank, session):
     except Exception as e:
         sv.logger.error(f'对{info["id"]}的检查出错:{e}')
 
+
 @on_command('jjcset', aliases='jjc设置', only_to_me=False, permission=perm.SUPERUSER)
 async def jjcset(session: CommandSession):
     global avail_notify, fre_detect, bind_limit, bind_share
@@ -1085,56 +1176,80 @@ async def jjcset(session: CommandSession):
         set_value = args[1]
         if set_item in ['击剑风控', 'detect']:
             if set_value in ['开', '开启', '启用', 'on']:
-                fre_detect = True
-                msg = "击剑风控开启成功，每隔15分钟检测，变化大于5次的用户将被临时关闭订阅"
+                if persist_config_setting('fre_detect', True):
+                    fre_detect = True
+                    msg = "击剑风控开启成功，每隔15分钟检查最近15分钟记录，已开启场次变化达到5次及以上时会临时限制推送"
+                else:
+                    msg = "保存设置失败，风控状态未更改，请查看日志"
             elif set_value in ['关', '关闭', '禁用', 'off']:
-                fre_detect = False
-                async with fre_lock:
-                    msg = "击剑风控关闭成功，同时已解除以下ID订阅限制"
-                    if jjc_fre_cache:
-                        msg += "jjc：\n"
-                        for jjc_fre_id in jjc_fre_cache:
-                            msg += str(jjc_fre_id) + "\n"
-                        await fre_bind_switch(jjc_fre_cache, 'jjc', True, auto=False)
-                        jjc_fre_cache.clear()
-                    if pjjc_fre_cache:
-                        msg += "pjjc：\n"
-                        for pjjc_fre_id in pjjc_fre_cache:
-                            msg += str(pjjc_fre_id) + "\n"
-                        await fre_bind_switch(pjjc_fre_cache, 'pjjc', True, auto=False)
-                        pjjc_fre_cache.clear()
+                if persist_config_setting('fre_detect', False):
+                    fre_detect = False
+                    async with fre_lock:
+                        msg = "击剑风控关闭成功，同时已解除以下ID订阅限制"
+                        binds = JJCB.select_all()
+                        jjc_fre_ids = {
+                            bind['game_id'] for bind in binds if bind['arena_risk_limited']
+                        }
+                        pjjc_fre_ids = {
+                            bind['game_id'] for bind in binds if bind['grand_arena_risk_limited']
+                        }
+                        if jjc_fre_ids:
+                            msg += "jjc：\n"
+                            for jjc_fre_id in jjc_fre_ids:
+                                msg += str(jjc_fre_id) + "\n"
+                            await fre_bind_switch(jjc_fre_ids, 'jjc', True, auto=False)
+                        if pjjc_fre_ids:
+                            msg += "pjjc：\n"
+                            for pjjc_fre_id in pjjc_fre_ids:
+                                msg += str(pjjc_fre_id) + "\n"
+                            await fre_bind_switch(pjjc_fre_ids, 'pjjc', True, auto=False)
+                else:
+                    msg = "保存设置失败，风控状态未更改，请查看日志"
             else:
                 msg = "可设置值:\n" \
                       "(on)开启\n" \
                       "(off)关闭"
         elif set_item in ['状态通知', 'notify']:
             if set_value in ['admin', '主人']:
-                avail_notify = 'admin'
-                msg = "设置状态变化为私聊主人成功"
+                if persist_config_setting('avail_notify', 'admin'):
+                    avail_notify = 'admin'
+                    msg = "设置状态变化为私聊主人成功"
+                else:
+                    msg = "保存设置失败，通知渠道未更改，请查看日志"
             elif set_value in ['broad', '广播']:
-                avail_notify = 'broad'
-                msg = "设置状态变化为群聊广播成功"
-            elif set_value in ['关', '关闭', '禁用', 'off']:
-                avail_notify = 'off'
-                msg = "关闭状态变化通知成功"
+                if persist_config_setting('avail_notify', 'broad'):
+                    avail_notify = 'broad'
+                    msg = "设置状态变化为群聊广播成功"
+                else:
+                    msg = "保存设置失败，通知渠道未更改，请查看日志"
             else:
                 msg = "可设置值:\n" \
                       "(admin)主人\n" \
-                      "(broad)广播\n" \
-                      "(off)关闭"
+                      "(broad)广播"
         elif set_item in ['绑定数', 'limit']:
             try:
-                bind_limit = int(set_value)
-                msg = f"设置最大绑定数{bind_limit}成功"
-            except:
+                new_bind_limit = int(set_value)
+            except ValueError:
                 msg = "设置值非数字，请检查"
+            else:
+                if persist_config_setting('bind_limit', new_bind_limit):
+                    bind_limit = new_bind_limit
+                    msg = f"设置最大绑定数{bind_limit}成功"
+                else:
+                    msg = "保存设置失败，绑定数限制未更改，请查看日志"
         elif set_item in ['订阅分享', 'share']:
             if set_value in ['开', '开启', '启用', 'on']:
-                bind_share = True
-                msg = "开启代查成功，@群友查询群友排名信息"
+                if persist_config_setting('bind_share', True):
+                    bind_share = True
+                    msg = "开启代查成功，@群友查询群友排名信息"
+                else:
+                    msg = "保存设置失败，订阅分享状态未更改，请查看日志"
             elif set_value in ['关', '关闭', '禁用', 'off']:
-                bind_share = False
-                msg = "关闭代查成功，只能查询自己排名信息"
+                if persist_config_setting('bind_share', False):
+                    bind_share = False
+                    msg = "关闭代查成功，只能查询自己排名信息"
+                else:
+                    msg = "保存设置失败，订阅分享状态未更改，请查看日志"
             else:
                 msg = "可设置值:\n" \
                       "(on)开启\n" \
@@ -1150,7 +1265,7 @@ async def jjcset(session: CommandSession):
 
 @on_command('jjcsetstatus', aliases='jjc设置状态', only_to_me=False, permission=perm.SUPERUSER)
 async def jjcsetstatus(session: CommandSession):
-    notify_dict = {"admin": "主人", "broad": "广播", "off": "关闭"}
+    notify_dict = {"admin": "主人", "broad": "广播"}
     msg_list = ["pcrjjc2设置状态:\n"
                 f"状态通知:{notify_dict[avail_notify]}\n"
                 f"击剑风控:{'开启' if fre_detect else '关闭'}\n"

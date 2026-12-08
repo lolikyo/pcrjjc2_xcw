@@ -4,8 +4,7 @@ from ..priconne import chara
 import time
 import zhconv
 from hoshino.aiorequests import run_sync_func
-from hoshino import util, R
-from typing import Union
+from hoshino import R
 
 path = R.img('pcrjjc2').path  # 获取文件所在目录的绝对路径f
 font_cn_path = str(f'{path}/fonts/SourceHanSansCN-Medium.otf')  # Path是路径对象，必须转为str之后ImageFont才能读取
@@ -13,14 +12,22 @@ font_tw_path = str(f'{path}/fonts/pcrtwfont.ttf')
 
 server_name = 'bilibili官方服务器' # 设置服务器名称
 
-running_loop: Union[asyncio.AbstractEventLoop, None] = None
 
-
-def sync_get_icon(id) -> R.ResImg:
-    obj = chara.fromid(id)
-    return asyncio.new_event_loop().run_until_complete(
-        asyncio.wait_for(obj.get_icon(), timeout=None, loop=running_loop)
-    )
+def sync_get_icon(chara_id) -> R.ResImg:
+    obj = chara.fromid(chara_id)
+    loop = asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
+        return loop.run_until_complete(
+            asyncio.wait_for(obj.get_icon(), timeout=10.0)
+        )
+    except asyncio.TimeoutError:
+        raise RuntimeError("图标请求超时") from None
+    finally:
+        try:
+            loop.close()
+        finally:
+            asyncio.set_event_loop(None)
 
 
 def get_im_frame(rank):
@@ -36,10 +43,12 @@ def get_im_frame(rank):
         frame_tmp = 'purple.png'
     elif rank <= 20:
         frame_tmp = 'red.png'
-    elif rank <= 23:  # 预测
+    elif rank <= 23:
         frame_tmp = 'green.png'
-    elif rank <= 26:  # 预测
+    elif rank <= 27:
         frame_tmp = 'orange.png'
+    elif rank <= 31:
+        frame_tmp = 'cyan.png'
     else:
         frame_tmp = 'color.png'
     im_frame = Image.open(f'{path}/img/frame/{frame_tmp}').convert("RGBA")  # 头像框
@@ -94,22 +103,16 @@ def _generate_info_pic_internal(data):
     font_black = (77, 76, 81, 255)
 
     # 资料卡 个人信息
-    user_name_text = _TraditionalToSimplified(data["user_info"]["user_name"])
-    user_name_text = util.filt_message(str(user_name_text))
+    user_name_text = data["user_info"]["user_name"]
     team_level_text = _TraditionalToSimplified(data["user_info"]["team_level"])
-    team_level_text = util.filt_message(str(team_level_text))
     total_power_text = _TraditionalToSimplified(
         data["user_info"]["total_power"])
-    total_power_text = util.filt_message(str(total_power_text))
     clan_name_text = _TraditionalToSimplified(data["clan_name"])
-    clan_name_text = util.filt_message(str(clan_name_text))
-    user_comment_arr = _TraditionalToSimplified(data["user_info"]["user_comment"])
-    user_comment_arr = util.filt_message(str(user_comment_arr))
-    user_comment_arr = _cut_str(user_comment_arr, 25)
+    user_comment_arr = _cut_str(
+        data["user_info"]["user_comment"], 25)
     last_login_time_text = _TraditionalToSimplified(time.strftime(
         "%Y/%m/%d %H:%M:%S", time.localtime(data["user_info"]["last_login_time"]))).split(' ')
     friend_num = _TraditionalToSimplified(data["user_info"]["friend_num"])
-    friend_num = util.filt_message(str(friend_num))
 
     draw.text((194, 120), user_name_text, font_black, font)
 
@@ -305,14 +308,8 @@ def _generate_support_pic_internal(data):
 
 
 async def generate_support_pic(*args, **kwargs):
-    global running_loop
-    if running_loop is None:
-        running_loop = asyncio.get_running_loop()
     return await run_sync_func(_generate_support_pic_internal, *args, **kwargs)
 
 
 async def generate_info_pic(*args, **kwargs):
-    global running_loop
-    if running_loop is None:
-        running_loop = asyncio.get_running_loop()
     return await run_sync_func(_generate_info_pic_internal, *args, **kwargs)

@@ -2,3 +2,4 @@
 *.xml
 __pycache__/*
 .idea
+version.txt
